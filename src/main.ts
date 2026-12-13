@@ -71,6 +71,12 @@ let saving = false;
 let appReady = false;
 let windowFocusedOnce = false;
 let suppressBlurUntil = 0;
+let saveHideTimer: number | undefined;
+
+function cancelSaveHide(): void {
+  if (saveHideTimer !== undefined) window.clearTimeout(saveHideTimer);
+  saveHideTimer = undefined;
+}
 
 /** 可选：窗口失去焦点时收起。常驻、面板打开、快捷键录制期间都不触发。 */
 function registerAutoHide(): void {
@@ -108,18 +114,20 @@ function setSource(source: string | null): void {
 }
 
 async function hideWindow(): Promise<void> {
+  cancelSaveHide();
   if (isAppLocked()) {
     // 锁屏时草稿与面板命令都被后端拦截；只隐藏窗口，解锁状态保持不变。
     await invoke("hide_window");
     return;
   }
+  const raw = getText();
+  if (!(await flushDraft()) || getText() !== raw) return;
   // 收起窗口时不做退出动画，避免面板还停留在一半
   closeSettings(false);
   // 收起窗口是明确的「离开」动作：编辑框内容随窗口一起收起，不阻塞热键。
   closeHistory(false, true);
   closeWelcome(false);
   setBackgroundInert(false);
-  await flushDraft();
   await invoke("hide_window");
 }
 
@@ -150,7 +158,10 @@ function settleSave(raw: string, message: string, options: SaveOptions): SaveRes
     endContinuation();
     if (!options.quiet) toast(message);
     if (options.hideOnSuccess !== false && !pinned) {
-      window.setTimeout(() => {
+      cancelSaveHide();
+      saveHideTimer = window.setTimeout(() => {
+        saveHideTimer = undefined;
+        if (getText() || pinned || saving || isAppLocked() || anyPanelOpen()) return;
         void invoke("hide_window");
       }, 380);
     }
@@ -360,7 +371,13 @@ async function showStartupNotice(): Promise<boolean> {
   return true;
 }
 
-const captureEditor = initEditor({ mount: ui.editorMount, onChange: scheduleDraftSave });
+const captureEditor = initEditor({
+  mount: ui.editorMount,
+  onChange: () => {
+    cancelSaveHide();
+    scheduleDraftSave();
+  },
+});
 ui.sourceToggle.hidden = captureEditor.kind !== "codemirror";
 initHistory({
   onContinue: (note) => {
@@ -439,7 +456,10 @@ const runtimeListeners = new AbortController();
 if ((import.meta as { env?: { MODE?: string } }).env?.MODE === "test") {
   (
     globalThis as unknown as { __flashnoteTeardown?: () => void }
-  ).__flashnoteTeardown = () => runtimeListeners.abort();
+  ).__flashnoteTeardown = () => {
+    cancelSaveHide();
+    runtimeListeners.abort();
+  };
 }
 
 window.addEventListener(

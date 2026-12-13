@@ -1847,6 +1847,42 @@ describe("历史面板的文件同步状态", () => {
 });
 
 describe("草稿", () => {
+  it("草稿写入失败时保留输入和窗口，重试成功后再收起", async () => {
+    let fail = true;
+    await boot({ save_draft: () => fail ? Promise.reject("磁盘满") : null });
+    await openHistory();
+    continueButton().click();
+    await flush();
+    const note = node<HTMLTextAreaElement>("#note");
+    note.value = "续写草稿";
+    note.dispatchEvent(new Event("input"));
+    note.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await flush();
+    expect(node<HTMLElement>("#toast-message").textContent).toContain("失败");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("hide_window");
+    expect(note.value).toBe("续写草稿");
+    expect(localStorage.getItem("flashnote.continuation")).toBeNull();
+    fail = false;
+    node<HTMLButtonElement>("#close-btn").click();
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("hide_window");
+    expect(localStorage.getItem("flashnote.continuation")).toContain("续写草稿");
+  });
+
+  it("保存后立刻输入下一条，取消上一条的收起定时器", async () => {
+    vi.useFakeTimers();
+    await boot();
+    const note = node<HTMLTextAreaElement>("#note");
+    note.value = "第一条";
+    note.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+    await flush();
+    expect(note.value).toBe("");
+    note.value = "下一条";
+    note.dispatchEvent(new Event("input"));
+    await vi.advanceTimersByTimeAsync(390);
+    expect(mocks.invoke).not.toHaveBeenCalledWith("hide_window");
+  });
+
   it("草稿读取返回时不覆盖用户已经输入的内容", async () => {
     let resolveDraft!: (value: string) => void;
     const draft = new Promise<string>((resolve) => {
