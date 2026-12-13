@@ -315,6 +315,18 @@ describe("编辑保护", () => {
 });
 
 describe("删除与撤销", () => {
+  it("删除同分钟同正文的条目时保留另一来源，提交包含选中来源", async () => {
+    notes = ["B", "A"].map((source) => ({ ...entry("09:00", "相同"), source }));
+    await boot({ list_notes: () => notes.slice() });
+    await openHistory();
+    vi.useFakeTimers();
+    deleteButton().click();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(mocks.invoke).toHaveBeenCalledWith("delete_note_entry", expect.objectContaining({ source: "B" }));
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0].textContent).toContain("来源：A");
+  });
+
   it("删除后 5 秒内撤销会恢复条目，且不会写盘", async () => {
     await boot();
     await openHistory();
@@ -411,6 +423,7 @@ describe("续写", () => {
       path: "D:\\Notes\\2026-10-21.md",
       date: "2026-10-21",
       time: "09:00",
+      source: null,
       content: "第一条",
       newContent: "第一条续写",
     });
@@ -617,6 +630,7 @@ describe("续写", () => {
   });
 
   it("续写状态随草稿跨重启恢复，保存仍更新原记录", async () => {
+    notes[0].source = "VS Code";
     await boot();
     await openHistory();
     continueButton().click();
@@ -647,6 +661,7 @@ describe("续写", () => {
       path: "D:\\Notes\\2026-10-21.md",
       date: "2026-10-21",
       time: "09:00",
+      source: "VS Code",
       content: "第一条",
       newContent: "续写草稿",
     });
@@ -672,16 +687,11 @@ describe("续写", () => {
     expect(node<HTMLElement>("#continuation-bar").hidden).toBe(true);
   });
 
-  it("原记录被外部改写后续写保存会刷新定位并重试", async () => {
-    let attempts = 0;
+  it("原记录已被移除时保留草稿，拒绝覆盖同分钟的另一条记录", async () => {
+    notes = [entry("09:00", "A"), entry("09:00", "B")];
     await boot({
-      update_note_entry: () => {
-        attempts += 1;
-        return attempts === 1
-          ? Promise.reject("没有找到这条笔记，可能已被其他程序修改")
-          : Promise.resolve([]);
-      },
-      get_note_entries: () => [entry("09:00", "外部修改后的正文")],
+      update_note_entry: (args) => args?.content === "A" ? Promise.reject("原记录已变化") : [],
+      get_note_entries: () => [entry("09:00", "B")],
     });
     await openHistory();
     continueButton().click();
@@ -696,12 +706,10 @@ describe("续写", () => {
     await flush();
 
     const updates = mocks.invoke.mock.calls.filter(([cmd]) => cmd === "update_note_entry");
-    expect(updates).toHaveLength(2);
-    expect(updates[1][1]).toMatchObject({
-      content: "外部修改后的正文",
-      newContent: "续写内容",
-    });
-    expect(node<HTMLElement>("#toast-message").textContent).toContain("已更新");
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toMatchObject({ content: "A", newContent: "续写内容" });
+    expect(note.value).toBe("续写内容");
+    expect(node<HTMLElement>("#toast-message").textContent).toContain("退出续写");
   });
 
   it("退出续写后再次续写同一条不会追加重复记录", async () => {
@@ -1562,6 +1570,25 @@ describe("云同步", () => {
     expect(node<HTMLElement>("#toast-message").textContent).toContain("请先点「保存」");
   });
 
+  it("立即同步会比较 GitHub 地址内的有效分支，分支区分大小写", async () => {
+    await boot({
+      get_settings: () => ({
+        ...baseSettings,
+        sync: { ...baseSettings.sync, kind: "github", enabled: true, url: "https://github.com/alice/notes/tree/main" },
+      }),
+    });
+    await openSettings();
+    const url = node<HTMLInputElement>("#sync-url");
+    url.value = "https://github.com/alice/notes/tree/Main";
+    node<HTMLButtonElement>("#sync-now").click();
+    await flush();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("sync_now");
+    url.value = "https://github.com/Alice/notes.git/tree/main/src?tab=test";
+    node<HTMLButtonElement>("#sync-now").click();
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("sync_now");
+  });
+
   it("保存失败时保留输入并显示后端错误", async () => {
     await boot({
       update_sync_config: () => Promise.reject("地址格式不正确"),
@@ -1719,6 +1746,20 @@ describe("云同步", () => {
 
     handler({
       payload: syncStatus({
+        configured: true, enabled: true, lastSyncAt: new Date().toISOString(),
+        summary: {
+          startedAt: new Date(Date.now() + 500).toISOString(),
+          uploaded: 0, downloaded: 0, merged: 0, deleted: 0, incomplete: true,
+          warnings: ["本轮请求数已达上限，剩余文件留待下一轮"],
+        },
+      }),
+    });
+    await flush();
+    expect(node<HTMLElement>("#sync-indicator").textContent).toBe("部分同步");
+    expect(node<HTMLElement>("#sync-indicator").title).toContain("请求数");
+
+    handler({
+      payload: syncStatus({
         configured: true,
         enabled: true,
         lastSyncAt: "2026-10-25T10:00:00Z",
@@ -1740,6 +1781,61 @@ describe("云同步", () => {
     await flush();
 
     expect(node<HTMLElement>("#sync-indicator").textContent).toBe("已同步");
+  });
+
+  it("同步下载后刷新历史正文，行内编辑期间推迟刷新", async () => {
+    await boot({ get_sync_file_states: () => [{ date: "2026-10-21", state: "synced" }] });
+    await openHistory();
+    const downloaded = () => statusHandler()({
+      payload: syncStatus({
+        configured: true, enabled: true, lastSyncAt: new Date().toISOString(),
+        summary: { uploaded: 0, downloaded: 1, merged: 0, deleted: 0, warnings: [] },
+      }),
+    });
+    notes = [entry("09:00", "设备 B 更新")];
+    downloaded();
+    await flush();
+    expect(node<HTMLElement>(".date-sync").textContent).toBe("已同步");
+    expect(entries()[0].textContent).toContain("设备 B 更新");
+    editButton().click();
+    node<HTMLTextAreaElement>(".entry-edit").value = "正在编辑";
+    notes = [entry("09:00", "设备 C 更新")];
+    downloaded();
+    await flush();
+    expect(node<HTMLTextAreaElement>(".entry-edit").value).toBe("正在编辑");
+    node<HTMLButtonElement>(".entry-edit-actions .btn:not(.primary)").click();
+    await flush();
+    expect(entries()[0].textContent).toContain("设备 C 更新");
+  });
+
+  it("同步重读已展开的分页，并保留五秒撤销窗口", async () => {
+    notes = Array.from({ length: 125 }, (_, index) => entry("09:00", `第 ${index} 条`));
+    await boot({
+      list_notes: (args) => {
+        const offset = Number(args?.offset);
+        return notes.slice(offset, offset + Number(args?.limit));
+      },
+    });
+    await openHistory();
+    node<HTMLButtonElement>(".load-more").click();
+    await flush();
+    expect(entries()).toHaveLength(125);
+    vi.useFakeTimers();
+    deleteButton().click();
+    notes[1] = entry("09:00", "跨设备编辑");
+    statusHandler()({
+      payload: syncStatus({
+        configured: true, enabled: true, lastSyncAt: new Date().toISOString(),
+        summary: { uploaded: 0, downloaded: 0, merged: 1, deleted: 0, warnings: [] },
+      }),
+    });
+    await flush();
+    expect(entries()).toHaveLength(124);
+    node<HTMLButtonElement>("#undo-action").click();
+    await flush();
+    expect(entries()).toHaveLength(125);
+    expect(entries()[1].textContent).toContain("跨设备编辑");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("delete_note_entry", expect.anything());
   });
 });
 
@@ -1839,6 +1935,42 @@ describe("历史面板的文件同步状态", () => {
 });
 
 describe("草稿", () => {
+  it("草稿写入失败时保留输入和窗口，重试成功后再收起", async () => {
+    let fail = true;
+    await boot({ save_draft: () => fail ? Promise.reject("磁盘满") : null });
+    await openHistory();
+    continueButton().click();
+    await flush();
+    const note = node<HTMLTextAreaElement>("#note");
+    note.value = "续写草稿";
+    note.dispatchEvent(new Event("input"));
+    note.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await flush();
+    expect(node<HTMLElement>("#toast-message").textContent).toContain("失败");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("hide_window");
+    expect(note.value).toBe("续写草稿");
+    expect(localStorage.getItem("flashnote.continuation")).toBeNull();
+    fail = false;
+    node<HTMLButtonElement>("#close-btn").click();
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("hide_window");
+    expect(localStorage.getItem("flashnote.continuation")).toContain("续写草稿");
+  });
+
+  it("保存后立刻输入下一条，取消上一条的收起定时器", async () => {
+    vi.useFakeTimers();
+    await boot();
+    const note = node<HTMLTextAreaElement>("#note");
+    note.value = "第一条";
+    note.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }));
+    await flush();
+    expect(note.value).toBe("");
+    note.value = "下一条";
+    note.dispatchEvent(new Event("input"));
+    await vi.advanceTimersByTimeAsync(390);
+    expect(mocks.invoke).not.toHaveBeenCalledWith("hide_window");
+  });
+
   it("草稿读取返回时不覆盖用户已经输入的内容", async () => {
     let resolveDraft!: (value: string) => void;
     const draft = new Promise<string>((resolve) => {

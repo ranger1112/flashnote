@@ -784,12 +784,13 @@ pub async fn delete_note_entry(
     date: String,
     time: String,
     content: String,
+    source: Option<String>,
 ) -> Result<(), String> {
     require_unlocked_app(&app)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
         let result = files::rewrite_note(&state, &path, |text| {
-            notes::remove_entry(text, &date, &time, &content)
+            notes::remove_entry(text, &date, &time, &content, source.as_deref())
         });
         if result.is_ok() {
             state.sync.schedule();
@@ -807,6 +808,7 @@ pub async fn update_note_entry(
     date: String,
     time: String,
     content: String,
+    source: Option<String>,
     new_content: String,
 ) -> Result<Vec<String>, String> {
     require_unlocked_app(&app)?;
@@ -816,7 +818,14 @@ pub async fn update_note_entry(
     run_blocking(move || {
         let state = app.state::<AppState>();
         let result = files::rewrite_note(&state, &path, |text| {
-            notes::replace_entry(text, &date, &time, &content, &new_content)
+            notes::replace_entry(
+                text,
+                &date,
+                &time,
+                &content,
+                source.as_deref(),
+                &new_content,
+            )
         });
         if result.is_ok() {
             state.sync.schedule();
@@ -824,40 +833,6 @@ pub async fn update_note_entry(
         }
         // 顺带把新正文里的标签算出来：前端改完立刻要刷新标签，不能等下次全量加载。
         result.map(|_| notes::extract_tags(&new_content))
-    })
-    .await
-}
-
-/// 读取某个日期文件里的全部条目；续写定位失败时用来刷新原记录内容。
-#[tauri::command]
-pub async fn get_note_entries(
-    app: AppHandle,
-    path: String,
-) -> Result<Vec<notes::NoteEntry>, String> {
-    require_unlocked_app(&app)?;
-    run_blocking(move || {
-        let state = app.state::<AppState>();
-        let notes_dir = PathBuf::from(
-            &state
-                .settings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .notes_dir,
-        );
-        let dir = notes_dir
-            .canonicalize()
-            .map_err(|err| format!("笔记目录不可用：{err}"))?;
-        let target = files::resolve_within(&dir, &path)?;
-        let text = std::fs::read_to_string(&target).map_err(|err| format!("读取失败：{err}"))?;
-        let date = target
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("")
-            .to_string();
-        Ok(notes::parse_entries(&text)
-            .into_iter()
-            .map(|(time, content, source)| notes::entry_for(&target, &date, time, content, source))
-            .collect())
     })
     .await
 }

@@ -282,7 +282,7 @@ pub(crate) fn resolve_within(dir: &Path, path: &str) -> Result<PathBuf, String> 
 /// 在笔记目录内改写单个文件：先备份，再原子替换。
 pub(crate) fn rewrite_note<F>(state: &AppState, path: &str, update: F) -> Result<(), String>
 where
-    F: FnOnce(&str) -> Option<String>,
+    F: FnOnce(&str) -> Result<String, &'static str>,
 {
     let notes_dir = PathBuf::from(
         &state
@@ -299,8 +299,7 @@ where
     let _guard = io_guard(state);
 
     let text = std::fs::read_to_string(&target).map_err(|err| format!("读取失败：{err}"))?;
-    let updated =
-        update(&text).ok_or_else(|| "没有找到这条笔记，可能已被其他程序修改".to_string())?;
+    let updated = update(&text)?;
     // 删除/编辑一条笔记不应该把整个 CRLF 文件改成 LF。
     let updated = preserve_line_endings(&text, updated);
 
@@ -308,21 +307,40 @@ where
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("notes");
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup = target.with_file_name(format!("{stem}.md.bak-{stamp}"));
-    crate::files::reject_reparse(&backup).map_err(|err| format!("备份失败：{err}"))?;
-    std::fs::copy(&target, &backup).map_err(|err| format!("备份失败：{err}"))?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%9f").to_string();
+    backup_note(&target, &stamp, text.as_bytes()).map_err(|err| format!("备份失败：{err}"))?;
+    // 外部编辑器不持有 io_guard，备份期间也可能有新内容写入。
+    if fs::read(&target).map_err(|err| format!("复核笔记失败：{err}"))? != text.as_bytes() {
+        return Err("笔记文件已变化，请刷新历史后核对".to_string());
+    }
 
     // 随机临时名 + create_new：预先放置的临时文件/符号链接不会被跟随。
     if let Err(err) = crate::files::write_atomic(&target, updated.as_bytes()) {
         return Err(format!("写入失败：{err}"));
     }
-    // 解析缓存按 mtime+size 判断，但同一秒内的改写可能撞上旧值；这里的 target
-    // 是 canonicalize 过的路径，和缓存键不一定相等，直接全清。
-    notes::invalidate_all();
+    notes::invalidate_cache(Path::new(path));
+    notes::invalidate_cache(&target);
 
     prune_backups(&dir, stem);
     Ok(())
+}
+
+fn backup_note(target: &Path, stamp: &str, original: &[u8]) -> io::Result<()> {
+    for sequence in 0..100 {
+        let path = target.with_extension(format!("md.bak-{stamp}-{sequence:02}"));
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(original)?;
+                return file.sync_all();
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "无法分配备份文件名",
+    ))
 }
 
 /// 按原文件的换行风格写回：CRLF 文件保持 CRLF，末尾有没有换行也照旧。
@@ -376,6 +394,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn same_second_backups_preserve_each_version_and_prune_oldest() {
+        let dir = temp_dir("same-second");
+        let target = dir.join("2026-10-21.md");
+        for version in 1..=6 {
+            backup_note(&target, "20261021-120000", version.to_string().as_bytes()).unwrap();
+        }
+        prune_backups(&dir, "2026-10-21");
+        let mut versions: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| fs::read_to_string(entry.path()).unwrap())
+            .collect();
+        versions.sort();
+        assert_eq!(versions, ["2", "3", "4", "5", "6"]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

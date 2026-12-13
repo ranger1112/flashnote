@@ -123,6 +123,7 @@ pub(crate) struct SyncSummary {
     pub skipped: usize,
     pub conflicts: usize,
     pub aborted: bool,
+    pub incomplete: bool,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     pub started_at: String,
@@ -141,11 +142,16 @@ impl SyncSummary {
         self.errors.push(format!("{name}：{error}"));
     }
 
+    fn defer(&mut self, name: &str, reason: impl std::fmt::Display) {
+        self.incomplete = true;
+        self.warnings.push(format!("{name}：{reason}"));
+    }
+
     /// 预期内的「这一轮做不完」不算失败：预算耗尽与超大文件只记警告。
     fn record(&mut self, name: &str, error: SyncError) {
         match error {
             SyncError::Budget | SyncError::TooLarge => {
-                self.warnings.push(format!("{name}：{error}"));
+                self.defer(name, error);
             }
             // 密码失效或持续限流时继续逐文件重试只会锤服务器：本轮到此为止，
             // 让调度器按正常节奏再来。
@@ -244,7 +250,6 @@ fn decide(
 }
 
 pub(crate) struct LocalFile {
-    pub bytes: Vec<u8>,
     pub text: String,
     pub sha256: String,
 }
@@ -266,8 +271,6 @@ enum LocalExpect {
     Absent,
     /// 文件内容必须仍是扫描时的摘要。
     Sha(String),
-    /// 不检查（新建文件）。
-    Any,
 }
 
 /// 把本地文件 I/O 放进阻塞线程池；网络请求仍然保持 async。
@@ -414,7 +417,7 @@ fn scan_local(dir: &Path) -> Result<LocalScan, SyncError> {
                 continue;
             }
         };
-        let text = match String::from_utf8(bytes.clone()) {
+        let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(_) => {
                 scan.warnings.push(format!("{name}：不是 UTF-8，已跳过"));
@@ -426,8 +429,7 @@ fn scan_local(dir: &Path) -> Result<LocalScan, SyncError> {
         scan.files.insert(
             name,
             LocalFile {
-                sha256: sha256_base64(&bytes),
-                bytes,
+                sha256: sha256_base64(text.as_bytes()),
                 text,
             },
         );
@@ -509,7 +511,8 @@ impl<B: SyncBackend> SyncEngine<B> {
                 return summary;
             }
         };
-        summary.warnings.extend(scan.warnings.iter().cloned());
+        summary.incomplete = !scan.skipped.is_empty();
+        summary.warnings.extend(scan.warnings);
 
         let caps = self.backend.capabilities();
         let remote_list = match self.backend.list().await {
@@ -577,50 +580,50 @@ impl<B: SyncBackend> SyncEngine<B> {
         let tracked = self.state.files.len();
         let mass_deletion = deletions > DELETE_MIN_FILES
             && deletions * 100 > tracked.saturating_mul(DELETE_RATIO_PERCENT);
-        // 「本地消失」只算本地真的没了的已跟踪文件：TrashLocal 是远端删除传播到
-        // 本地，本地内容还在，不属于「目录被清空」。Forget 也算，避免远端刚好已删
-        // 掉一两篇时差几个数漏判。RestoreLocal 同样是「本地没了、远端还在」，
-        // 漏掉它会让目录被清空时仍删掉那些远端没变的文件。
-        let local_gone = plans
-            .iter()
-            .filter(|(_, action)| {
-                matches!(
-                    action,
-                    Action::DeleteRemote | Action::Forget | Action::RestoreLocal
-                )
-            })
-            .count();
-        let remote_deletes = plans
-            .iter()
-            .filter(|(_, action)| matches!(action, Action::DeleteRemote))
-            .count();
-        // 被跳过（非 UTF-8 / 超大 / 读不了）的文件本地还在，不能算「消失」。
-        let ambiguous = scan
-            .skipped
-            .iter()
-            .filter(|name| self.state.files.contains_key(*name))
-            .count();
+        // 直接检查已跟踪文件。远端版本号变化会让缺失文件先走 RestoreLocal，
+        // 即使本轮没有 DeleteRemote，也必须在下载新文件之前记录保护名单。
         let all_missing = tracked >= DELETE_ALL_MIN_FILES
-            && remote_deletes > 0
-            && local_gone + ambiguous == tracked;
-        if mass_deletion || all_missing {
-            // 只拦删除，其余上传/下载/合并照常：否则一次合法的大批删除会让
-            // 整个笔记库永久停止同步，也没有用户出口。
+            && self
+                .state
+                .files
+                .keys()
+                .all(|name| !scan.files.contains_key(name));
+        let protected = &mut self.state.protected_deletions;
+        protected.retain(|name| {
+            self.state.files.contains_key(name)
+                && !(scan.files.contains_key(name) && remote.contains_key(name))
+        });
+        let previous_count = protected.len();
+        if all_missing {
+            // 文件暂时不可读时也保留保护，下一轮它可能彻底消失。
+            protected.extend(self.state.files.keys().cloned());
+        }
+        let mut blocked = 0;
+        for (name, action) in &mut plans {
+            let deletion = matches!(action, Action::DeleteRemote | Action::TrashLocal);
+            let restore = *action == Action::RestoreLocal;
+            if deletion && mass_deletion {
+                protected.insert(name.clone());
+            }
+            if (deletion || restore) && protected.contains(name) {
+                *action = Action::Skip;
+                blocked += 1;
+            }
+        }
+        if blocked > 0 {
             summary.error(
                 "安全阀",
-                format!("本轮拟删除 {deletions} 个文件（共 {tracked} 个已同步），已跳过删除"),
+                format!("已暂停 {blocked} 个文件的删除传播。请恢复缺失文件后重新同步"),
             );
-            // 「本地全没了」时连 RestoreLocal 也跳过：否则恢复回来的几篇会让
-            // 下一轮不再满足 all_missing，剩下的远端文件照样被删。目录保持为空，
-            // 安全阀会一直生效，直到用户把目录恢复。
-            plans = plans
-                .into_iter()
-                .map(|(name, action)| match action {
-                    Action::DeleteRemote | Action::TrashLocal => (name, Action::Skip),
-                    Action::RestoreLocal if all_missing => (name, Action::Skip),
-                    other => (name, other),
-                })
-                .collect();
+        }
+        if protected.len() > previous_count {
+            // 新增文件可能改变下一轮的分母。先保存保护名单，再执行其它变更。
+            if let Err(error) = self.save_state().await {
+                summary.aborted = true;
+                summary.error("同步状态", error);
+                summary.finished_at = Some(now_iso());
+                return summary;
+            }
         }
 
         let mut trash_dir: Option<PathBuf> = None;
@@ -645,15 +648,19 @@ impl<B: SyncBackend> SyncEngine<B> {
         }
 
         self.state.last_sync_at = Some(now_iso());
-        let store = self.store.clone();
-        let snapshot = self.state.clone();
-        match blocking(move || store.save(&snapshot)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => summary.error("同步状态", error),
-            Err(error) => summary.error("同步状态", error),
+        if let Err(error) = self.save_state().await {
+            summary.error("同步状态", error);
         }
         summary.finished_at = Some(now_iso());
         summary
+    }
+
+    async fn save_state(&self) -> Result<(), SyncError> {
+        let store = self.store.clone();
+        let snapshot = self.state.clone();
+        blocking(move || store.save(&snapshot))
+            .await?
+            .map_err(|error| SyncError::Io(error.to_string()))
     }
 
     /// 懒创建本轮 trash 目录：同一轮的所有删除共用一个时间戳目录。
@@ -712,9 +719,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             Action::Download | Action::RestoreLocal | Action::Merge
         );
         if reads_remote && remote.is_some_and(|meta| meta.size > MAX_FILE_BYTES) {
-            summary
-                .warnings
-                .push(format!("{name}：远端文件超过 2 MiB，已跳过"));
+            summary.defer(name, "远端文件超过 2 MiB，已跳过");
             return;
         }
 
@@ -729,16 +734,10 @@ impl<B: SyncBackend> SyncEngine<B> {
                 if action == Action::UploadRevive {
                     match self.backend.exists(name).await {
                         Ok(true) => {
-                            summary
-                                .warnings
-                                .push(format!("{name}：远端仍存在，本轮不覆盖"));
+                            summary.defer(name, "远端仍存在，本轮不覆盖");
                             return;
                         }
                         Ok(false) => {}
-                        Err(error @ SyncError::Budget) => {
-                            summary.warnings.push(format!("{name}：{error}"));
-                            return;
-                        }
                         Err(error) => {
                             // 走 record：401 要继续中止整轮，其余错误只记当前文件。
                             summary.record(name, error);
@@ -753,9 +752,10 @@ impl<B: SyncBackend> SyncEngine<B> {
                     },
                     _ => Expect::Absent,
                 };
-                match self.backend.put(name, &local.bytes, expect).await {
+                match self.backend.put(name, local.text.as_bytes(), expect).await {
                     Ok(version) => {
-                        self.commit(name, &local.bytes, version, summary).await;
+                        self.commit(name, local.text.as_bytes(), version, summary)
+                            .await;
                         summary.uploaded += 1;
                     }
                     Err(error) => summary.record(name, error),
@@ -765,17 +765,13 @@ impl<B: SyncBackend> SyncEngine<B> {
                 Ok(Some((bytes, version))) => {
                     // 列表里的 size 可能缺失或被服务器写错，收到内容后再复查一次。
                     if bytes.len() as u64 > MAX_FILE_BYTES {
-                        summary
-                            .warnings
-                            .push(format!("{name}：远端文件超过 2 MiB，已跳过"));
+                        summary.defer(name, "远端文件超过 2 MiB，已跳过");
                         return;
                     }
                     // 与扫描、合并使用同一口径：不是 UTF-8 的内容绝不写进本地，
                     // 否则下一轮会因为无法解析而永远跳过这个文件。
                     if std::str::from_utf8(&bytes).is_err() {
-                        summary
-                            .warnings
-                            .push(format!("{name}：远端文件不是 UTF-8，已跳过"));
+                        summary.defer(name, "远端文件不是 UTF-8，已跳过");
                         return;
                     }
                     // 版本令牌可能来自 GET 与 PROPFIND 两个来源。内容与我们上次
@@ -808,9 +804,7 @@ impl<B: SyncBackend> SyncEngine<B> {
                     summary.downloaded += 1;
                 }
                 Ok(None) => {
-                    summary
-                        .warnings
-                        .push(format!("{name}：远端文件已消失，留待下一轮"));
+                    summary.defer(name, "远端文件已消失，留待下一轮");
                 }
                 Err(error) => summary.record(name, error),
             },
@@ -822,9 +816,7 @@ impl<B: SyncBackend> SyncEngine<B> {
                 let (remote_bytes, remote_version) = match self.backend.get(name).await {
                     Ok(Some(value)) => value,
                     Ok(None) => {
-                        summary
-                            .warnings
-                            .push(format!("{name}：远端文件已消失，留待下一轮"));
+                        summary.defer(name, "远端文件已消失，留待下一轮");
                         return;
                     }
                     Err(error) => {
@@ -833,9 +825,7 @@ impl<B: SyncBackend> SyncEngine<B> {
                     }
                 };
                 if remote_bytes.len() as u64 > MAX_FILE_BYTES {
-                    summary
-                        .warnings
-                        .push(format!("{name}：远端文件超过 2 MiB，已跳过"));
+                    summary.defer(name, "远端文件超过 2 MiB，已跳过");
                     return;
                 }
                 let Some(remote_text) = String::from_utf8(remote_bytes).ok() else {
@@ -877,7 +867,7 @@ impl<B: SyncBackend> SyncEngine<B> {
                             if local.text.contains("\r\n") && !result.text.contains("\r\n") {
                                 result.text.replace('\n', "\r\n")
                             } else {
-                                result.text.clone()
+                                result.text
                             };
                         // 合并结果超过协议上限时不能上传：本地会被扫描永久跳过，
                         // 远端也会被 GitHub 拒绝。退回冲突副本，至少两边内容都留着。
@@ -1009,13 +999,7 @@ impl<B: SyncBackend> SyncEngine<B> {
                 match self.backend.exists(name).await {
                     Ok(false) => {}
                     Ok(true) => {
-                        summary
-                            .warnings
-                            .push(format!("{name}：远端仍存在，本轮不删除本地副本"));
-                        return;
-                    }
-                    Err(error @ SyncError::Budget) => {
-                        summary.warnings.push(format!("{name}：{error}"));
+                        summary.defer(name, "远端仍存在，本轮不删除本地副本");
                         return;
                     }
                     Err(error) => {
@@ -1030,7 +1014,10 @@ impl<B: SyncBackend> SyncEngine<B> {
                         return;
                     }
                 };
-                if let Err(error) = self.backup_to_trash(dir, name, local.bytes.clone()).await {
+                if let Err(error) = self
+                    .backup_to_trash(dir, name, local.text.as_bytes().to_vec())
+                    .await
+                {
                     summary.error(name, error);
                     return;
                 }
@@ -1059,7 +1046,11 @@ impl<B: SyncBackend> SyncEngine<B> {
             return;
         };
         if let Err(error) = self
-            .write_local(&conflict, remote_text.as_bytes().to_vec(), LocalExpect::Any)
+            .write_local(
+                &conflict,
+                remote_text.as_bytes().to_vec(),
+                LocalExpect::Absent,
+            )
             .await
         {
             summary.error(name, error);
@@ -1069,7 +1060,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             .backend
             .put(
                 name,
-                &local.bytes,
+                local.text.as_bytes(),
                 Expect::Version {
                     version: remote_version,
                     sha256: Some(sha256_base64(remote_text.as_bytes())),
@@ -1078,11 +1069,10 @@ impl<B: SyncBackend> SyncEngine<B> {
             .await
         {
             Ok(version) => {
-                self.commit(name, &local.bytes, version, summary).await;
+                self.commit(name, local.text.as_bytes(), version, summary)
+                    .await;
                 summary.conflicts += 1;
-                summary
-                    .warnings
-                    .push(format!("{name}：无法逐条合并，远端内容已保存为 {conflict}"));
+                summary.defer(name, format!("无法逐条合并，远端内容已保存为 {conflict}"));
             }
             Err(error) => summary.record(name, error),
         }
@@ -1134,17 +1124,14 @@ impl<B: SyncBackend> SyncEngine<B> {
         }
         self.state.files.insert(name.to_string(), record);
 
-        let store = self.store.clone();
-        let snapshot = self.state.clone();
-        match blocking(move || store.save(&snapshot)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => summary.error(name, format!("保存同步状态失败：{error}")),
-            Err(error) => summary.error(name, error),
+        if let Err(error) = self.save_state().await {
+            summary.error(name, format!("保存同步状态失败：{error}"));
         }
     }
 
     async fn forget(&mut self, name: &str) {
         self.state.files.remove(name);
+        self.state.protected_deletions.remove(name);
         let store = self.store.clone();
         let owned_name = name.to_string();
         let snapshot = self.state.clone();
@@ -1189,7 +1176,6 @@ impl<B: SyncBackend> SyncEngine<B> {
                             )));
                         }
                     }
-                    LocalExpect::Any => {}
                 }
                 write_atomic(&path, &bytes)
                     .map_err(|error| SyncError::Io(format!("写入 {owned_name} 失败：{error}")))?;
@@ -1837,6 +1823,95 @@ mod tests {
     }
 
     #[test]
+    fn deletion_guard_survives_download_and_restart_until_files_return() {
+        let harness = Harness::new("valve-restart");
+        for day in 1..=4 {
+            harness.write(&format!("2026-10-{day:02}.md"), "original\n");
+        }
+        assert_eq!(harness.run().uploaded, 4);
+        for name in harness.backend.names() {
+            fs::remove_file(harness.notes.join(name)).unwrap();
+        }
+        harness
+            .backend
+            .put_remote("2026-10-05.md", b"new\n".to_vec());
+        let first = harness.run();
+        assert_eq!((first.deleted, first.downloaded), (0, 1));
+        // 每次 run 都从磁盘重新读取状态。新增文件让第二轮不再满足「全部消失」。
+        let second = harness.run();
+        assert_eq!(second.deleted, 0, "{second:?}");
+        assert!(second.errors.iter().any(|error| error.contains("安全阀")));
+        assert_eq!(harness.backend.names().len(), 5);
+
+        harness.write("2026-10-01.md", "original\n");
+        assert_eq!(harness.run().deleted, 0);
+        fs::remove_file(harness.notes.join("2026-10-01.md")).unwrap();
+        assert_eq!(harness.run().deleted, 1);
+        assert!(harness.backend.content("2026-10-02.md").is_some());
+    }
+
+    #[test]
+    fn version_drift_cannot_bypass_the_deletion_guard_after_a_download() {
+        let harness = Harness::new("valve-version-drift");
+        for day in 1..=3 {
+            harness.write(&format!("2026-10-{day:02}.md"), "original\n");
+        }
+        assert_eq!(harness.run().uploaded, 3);
+        for name in harness.backend.names() {
+            fs::remove_file(harness.notes.join(&name)).unwrap();
+            harness.backend.put_remote(&name, b"original\n".to_vec());
+        }
+        harness
+            .backend
+            .put_remote("2026-10-04.md", b"new\n".to_vec());
+        assert_eq!(harness.run().downloaded, 1);
+        let second = harness.run();
+        assert_eq!(second.deleted, 0, "{second:?}");
+        assert_eq!(harness.backend.names().len(), 4);
+    }
+
+    #[test]
+    fn missing_library_protects_skipped_files_that_disappear_later() {
+        let harness = Harness::new("valve-skipped");
+        for day in 1..=3 {
+            harness.write(&format!("2026-10-{day:02}.md"), "original\n");
+        }
+        assert_eq!(harness.run().uploaded, 3);
+        for day in 1..=2 {
+            fs::remove_file(harness.notes.join(format!("2026-10-{day:02}.md"))).unwrap();
+        }
+        let skipped = harness.notes.join("2026-10-03.md");
+        fs::write(&skipped, [0xff]).unwrap();
+        harness.write("2026-10-04.md", "new\n");
+        let first = harness.run();
+        assert!(first.incomplete);
+        assert_eq!((first.deleted, first.uploaded), (0, 1));
+        fs::remove_file(skipped).unwrap();
+        assert_eq!(harness.run().deleted, 0);
+        assert_eq!(harness.backend.names().len(), 4);
+    }
+
+    #[test]
+    fn first_sync_preserves_remote_freeform_markdown_in_a_conflict_copy() {
+        let harness = Harness::new("freeform-header");
+        let name = "2026-10-01.md";
+        let local = "# 2026-10-01\n\n- 09:00 local\n";
+        let remote = "# 2026-10-01\n\n## travel notes\n\nremote-only paragraph\n";
+        harness.write(name, local);
+        harness.backend.put_remote(name, remote.as_bytes().to_vec());
+        let result = harness.run();
+        assert_eq!((result.conflicts, result.merged), (1, 0));
+        assert_eq!(harness.read(name), local);
+        let copy = fs::read_dir(&harness.notes)
+            .unwrap()
+            .flatten()
+            .find(|item| item.file_name().to_string_lossy().contains(".conflict-"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), remote);
+        assert_eq!(harness.run().uploaded, 1);
+    }
+
+    #[test]
     fn all_tracked_files_missing_aborts_small_library() {
         let harness = Harness::new("valve-small");
         for day in 1..=4 {
@@ -2119,6 +2194,16 @@ mod tests {
     }
 
     #[test]
+    fn deferred_work_is_distinct_from_informational_warnings() {
+        let mut result = SyncSummary::new();
+        result.warnings.push("已备份旧状态".into());
+        assert!(!result.incomplete);
+        result.record("2026-10-01.md", SyncError::Budget);
+        assert!(result.incomplete);
+        assert!(result.errors.is_empty());
+    }
+
+    #[test]
     fn oversized_remote_file_is_skipped() {
         let harness = Harness::new("oversize-remote");
         harness
@@ -2127,6 +2212,7 @@ mod tests {
 
         let summary = harness.run();
         assert_eq!(summary.downloaded, 0, "{summary:?}");
+        assert!(summary.incomplete);
         assert!(summary
             .warnings
             .iter()

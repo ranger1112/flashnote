@@ -17,7 +17,6 @@ import {
   activeContinuation,
   endContinuation,
   initContinuation,
-  refreshContinuationContent,
   startContinuation,
   updateContinuationContent,
 } from "./continuation";
@@ -72,6 +71,12 @@ let saving = false;
 let appReady = false;
 let windowFocusedOnce = false;
 let suppressBlurUntil = 0;
+let saveHideTimer: number | undefined;
+
+function cancelSaveHide(): void {
+  if (saveHideTimer !== undefined) window.clearTimeout(saveHideTimer);
+  saveHideTimer = undefined;
+}
 
 /** 可选：窗口失去焦点时收起。常驻、面板打开、快捷键录制期间都不触发。 */
 function registerAutoHide(): void {
@@ -109,18 +114,20 @@ function setSource(source: string | null): void {
 }
 
 async function hideWindow(): Promise<void> {
+  cancelSaveHide();
   if (isAppLocked()) {
     // 锁屏时草稿与面板命令都被后端拦截；只隐藏窗口，解锁状态保持不变。
     await invoke("hide_window");
     return;
   }
+  const raw = getText();
+  if (!(await flushDraft()) || getText() !== raw) return;
   // 收起窗口时不做退出动画，避免面板还停留在一半
   closeSettings(false);
   // 收起窗口是明确的「离开」动作：编辑框内容随窗口一起收起，不阻塞热键。
   closeHistory(false, true);
   closeWelcome(false);
   setBackgroundInert(false);
-  await flushDraft();
   await invoke("hide_window");
 }
 
@@ -151,7 +158,10 @@ function settleSave(raw: string, message: string, options: SaveOptions): SaveRes
     endContinuation();
     if (!options.quiet) toast(message);
     if (options.hideOnSuccess !== false && !pinned) {
-      window.setTimeout(() => {
+      cancelSaveHide();
+      saveHideTimer = window.setTimeout(() => {
+        saveHideTimer = undefined;
+        if (getText() || pinned || saving || isAppLocked() || anyPanelOpen()) return;
         void invoke("hide_window");
       }, 380);
     }
@@ -185,21 +195,7 @@ async function saveNote(options: SaveOptions = {}): Promise<SaveResult> {
         return settleSave(raw, `未修改 · ${target.time}`, options);
       }
 
-      const update = () =>
-        invoke<string[]>("update_note_entry", {
-          path: target.path,
-          date: target.date,
-          time: target.time,
-          content: target.content,
-          newContent: content,
-        });
-      try {
-        await update();
-      } catch (error) {
-        // 原记录可能已被历史面板、外部编辑器或同步改写：刷新定位依据后重试一次
-        if (!(await refreshContinuationContent(target))) throw error;
-        await update();
-      }
+      await invoke<string[]>("update_note_entry", { ...target, newContent: content });
       // 已经在磁盘上产生变更，先标记待同步；真正的同步结果由 sync-status 广播回来。
       markSyncPending();
       // 下一次保存必须用新正文定位原记录
@@ -214,7 +210,7 @@ async function saveNote(options: SaveOptions = {}): Promise<SaveResult> {
     endContinuation();
     return settleSave(raw, `已保存 · ${saved.time}`, options);
   } catch (error) {
-    toast(String(error), true);
+    toast(target ? `${String(error)}。可退出续写并另存为新记录` : String(error), true);
     return { ok: false, editorChanged: false };
   } finally {
     saving = false;
@@ -375,7 +371,13 @@ async function showStartupNotice(): Promise<boolean> {
   return true;
 }
 
-const captureEditor = initEditor({ mount: ui.editorMount, onChange: scheduleDraftSave });
+const captureEditor = initEditor({
+  mount: ui.editorMount,
+  onChange: () => {
+    cancelSaveHide();
+    scheduleDraftSave();
+  },
+});
 ui.sourceToggle.hidden = captureEditor.kind !== "codemirror";
 initHistory({
   onContinue: (note) => {
@@ -454,7 +456,10 @@ const runtimeListeners = new AbortController();
 if ((import.meta as { env?: { MODE?: string } }).env?.MODE === "test") {
   (
     globalThis as unknown as { __flashnoteTeardown?: () => void }
-  ).__flashnoteTeardown = () => runtimeListeners.abort();
+  ).__flashnoteTeardown = () => {
+    cancelSaveHide();
+    runtimeListeners.abort();
+  };
 }
 
 window.addEventListener(

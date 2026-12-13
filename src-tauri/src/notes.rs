@@ -5,8 +5,8 @@ use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::SystemTime,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Instant, SystemTime},
 };
 
 /// 来源标题来自前台窗口，属于外部不可信数据：写入 Markdown 前压平空白、限长，
@@ -183,6 +183,7 @@ pub(crate) struct BlockSpan {
 pub(crate) struct NoteLayout {
     pub header: Vec<String>,
     pub spans: Vec<BlockSpan>,
+    pub unclosed_fence: bool,
 }
 
 /// 把文件拆成「头部 + 条目块」，并记录每个块在原文中的行号。
@@ -210,6 +211,8 @@ pub(crate) fn split_spans(text: &str) -> NoteLayout {
                 if !is_blank {
                     pending.last_content = index;
                 }
+            } else {
+                header.push(line.clone());
             }
             if closes_fence(&line, open) {
                 open_fence = None;
@@ -253,7 +256,10 @@ pub(crate) fn split_spans(text: &str) -> NoteLayout {
                     pending.last_content = index;
                 }
             }
-            None => header.push(line),
+            None => {
+                open_fence = fence_marker(&line);
+                header.push(line);
+            }
         }
         previous_blank = is_blank;
     }
@@ -275,7 +281,11 @@ pub(crate) fn split_spans(text: &str) -> NoteLayout {
         header.pop();
     }
 
-    NoteLayout { header, spans }
+    NoteLayout {
+        header,
+        spans,
+        unclosed_fence: open_fence.is_some(),
+    }
 }
 
 /// 把文件拆成「头部 + 条目块」。代码围栏内的标题行不会被当作新条目。
@@ -479,18 +489,37 @@ pub(crate) fn render_file(date: &str, header: &[String], blocks: &[RawEntry]) ->
     format!("{head}\n\n{body}\n")
 }
 
-fn find_block(blocks: &[RawEntry], time: &str, content: &str) -> Option<usize> {
-    blocks.iter().position(|block| {
-        block.time == time && parse_block(block).is_some_and(|(_, value, _)| value == content)
-    })
+fn find_block(
+    blocks: &[RawEntry],
+    time: &str,
+    content: &str,
+    source: Option<&str>,
+) -> Result<usize, &'static str> {
+    let mut matches = blocks.iter().enumerate().filter(|(_, block)| {
+        block.time == time
+            && parse_block(block)
+                .is_some_and(|(_, value, origin)| value == content && origin.as_deref() == source)
+    });
+    let (index, _) = matches.next().ok_or("原记录已变化，请刷新历史后核对")?;
+    // 两条记录完全相同时，文件顺序和历史列表顺序相反，不能猜测目标。
+    if matches.next().is_some() {
+        return Err("存在完全相同的记录，请在笔记文件中核对并区分它们");
+    }
+    Ok(index)
 }
 
-/// 删除一条笔记；找不到时返回 `None`，调用方不应改写文件。
-pub fn remove_entry(text: &str, date: &str, time: &str, content: &str) -> Option<String> {
+/// 删除一条笔记，无法唯一定位时拒绝改写。
+pub fn remove_entry(
+    text: &str,
+    date: &str,
+    time: &str,
+    content: &str,
+    source: Option<&str>,
+) -> Result<String, &'static str> {
     let (header, mut blocks) = split_entries(text);
-    let index = find_block(&blocks, time, content)?;
+    let index = find_block(&blocks, time, content, source)?;
     blocks.remove(index);
-    Some(render_file(date, &header, &blocks))
+    Ok(render_file(date, &header, &blocks))
 }
 
 /// 原地替换一条笔记的内容，保留原有格式与来源。
@@ -499,22 +528,25 @@ pub fn replace_entry(
     date: &str,
     time: &str,
     content: &str,
+    source: Option<&str>,
     new_content: &str,
-) -> Option<String> {
+) -> Result<String, &'static str> {
     let (header, mut blocks) = split_entries(text);
-    let index = find_block(&blocks, time, content)?;
+    let index = find_block(&blocks, time, content, source)?;
     let markdown = markdown_time(&blocks[index].lines[0]).is_some();
-    let source = parse_block(&blocks[index]).and_then(|(_, _, source)| source);
     let rendered = if markdown {
-        format_entry_markdown(time, new_content, source.as_deref())
+        format_entry_markdown(time, new_content, source)
     } else {
-        format_entry(time, new_content, source.as_deref())
+        format_entry(time, new_content, source)
     };
+    if split_spans(&rendered).unclosed_fence {
+        return Err("请先闭合正文中的代码块");
+    }
     blocks[index] = RawEntry {
         time: time.to_string(),
         lines: rendered.lines().map(str::to_string).collect(),
     };
-    Some(render_file(date, &header, &blocks))
+    Ok(render_file(date, &header, &blocks))
 }
 
 /// 列出笔记目录中的日期文件，按日期倒序。
@@ -536,30 +568,15 @@ fn note_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub(crate) fn entry_for(
-    path: &Path,
-    date: &str,
-    time: String,
-    content: String,
-    source: Option<String>,
-) -> NoteEntry {
-    let tags = extract_tags(&content);
-    entry_with_tags(path, date, time, content, source, tags)
-}
+type ParsedEntry = (String, String, Option<String>);
 
-fn entry_with_tags(
-    path: &Path,
-    date: &str,
-    time: String,
-    content: String,
-    source: Option<String>,
-    tags: Vec<String>,
-) -> NoteEntry {
+fn entry_for(path: &Path, date: &str, entry: &ParsedEntry, tags: Vec<String>) -> NoteEntry {
+    let (time, content, source) = entry;
     NoteEntry {
         date: date.to_string(),
-        time,
-        content,
-        source,
+        time: time.clone(),
+        content: content.clone(),
+        source: source.clone(),
         tags,
         path: path.to_string_lossy().to_string(),
     }
@@ -665,7 +682,8 @@ fn read_note(path: &Path) -> std::io::Result<String> {
 struct CachedFile {
     modified: SystemTime,
     len: u64,
-    entries: Vec<(String, String, Option<String>)>,
+    last_used: Instant,
+    entries: Arc<[ParsedEntry]>,
 }
 
 /// 缓存条目上限：长期运行且频繁换目录时不至于无限增长。
@@ -688,14 +706,8 @@ pub fn invalidate_cache(path: &Path) {
     with_cache(|cache| cache.remove(path));
 }
 
-/// 清空整个解析缓存。改写路径拿到的可能是一份 canonicalize 过的路径，和
-/// 缓存键（`notes_dir.join(name)`）不一定逐字相等，直接全清最稳妥。
-pub(crate) fn invalidate_all() {
-    with_cache(|cache| cache.clear());
-}
-
 /// 读取并解析一个日期文件；命中缓存时只需一次 stat，不用读盘和重新解析。
-fn entries_of(path: &Path) -> Option<Vec<(String, String, Option<String>)>> {
+fn entries_of(path: &Path) -> Option<Arc<[ParsedEntry]>> {
     if crate::files::is_reparse_point(path) {
         log::warn!("跳过符号链接/重解析点笔记：{}", path.display());
         return None;
@@ -712,9 +724,12 @@ fn entries_of(path: &Path) -> Option<Vec<(String, String, Option<String>)>> {
 
     let cached = with_cache(|cache| {
         cache
-            .get(path)
+            .get_mut(path)
             .filter(|hit| hit.modified == modified && hit.len == len)
-            .map(|hit| hit.entries.clone())
+            .map(|hit| {
+                hit.last_used = Instant::now();
+                Arc::clone(&hit.entries)
+            })
     });
     if let Some(entries) = cached {
         return Some(entries);
@@ -727,17 +742,21 @@ fn entries_of(path: &Path) -> Option<Vec<(String, String, Option<String>)>> {
             return None;
         }
     };
-    let entries = parse_entries(&text);
+    let entries: Arc<[ParsedEntry]> = parse_entries(&text).into();
     with_cache(|cache| {
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
+        if cache.len() >= CACHE_LIMIT && !cache.contains_key(path) {
+            if let Some((oldest, _)) = cache.iter().min_by_key(|(_, file)| file.last_used) {
+                let oldest = oldest.clone();
+                cache.remove(&oldest);
+            }
         }
         cache.insert(
             path.to_path_buf(),
             CachedFile {
                 modified,
                 len,
-                entries: entries.clone(),
+                last_used: Instant::now(),
+                entries: Arc::clone(&entries),
             },
         );
     });
@@ -787,16 +806,15 @@ pub fn load_recent(dir: &Path, limit: usize, offset: usize) -> std::io::Result<V
             .and_then(|stem| stem.to_str())
             .unwrap_or("")
             .to_string();
-        let Some(mut parsed) = entries_of(&path) else {
+        let Some(parsed) = entries_of(&path) else {
             continue;
         };
-        parsed.reverse();
-        for (time, content, source) in parsed {
+        for entry in parsed.iter().rev() {
             if skipped < offset {
                 skipped += 1;
                 continue;
             }
-            result.push(entry_for(&path, &date, time, content, source));
+            result.push(entry_for(&path, &date, entry, extract_tags(&entry.1)));
             if result.len() >= limit {
                 return Ok(result);
             }
@@ -825,14 +843,14 @@ pub fn search_entries(dir: &Path, query: &str, limit: usize) -> std::io::Result<
             .and_then(|stem| stem.to_str())
             .unwrap_or("")
             .to_string();
-        let Some(mut parsed) = entries_of(&path) else {
+        let Some(parsed) = entries_of(&path) else {
             continue;
         };
-        parsed.reverse();
-        for (time, content, source) in parsed {
+        for entry in parsed.iter().rev() {
+            let (time, content, source) = entry;
             let Some(tag) = tag_query else {
-                if matches_query(&date, &time, &content, source.as_deref(), needle, &folded) {
-                    text_hits.push(entry_for(&path, &date, time, content, source));
+                if matches_query(&date, time, content, source.as_deref(), needle, &folded) {
+                    text_hits.push(entry_for(&path, &date, entry, extract_tags(content)));
                     // 普通关键词：凑够条数立刻返回，不把整库都扫一遍再截断
                     if text_hits.len() >= limit {
                         return Ok(text_hits);
@@ -842,9 +860,9 @@ pub fn search_entries(dir: &Path, query: &str, limit: usize) -> std::io::Result<
             };
 
             // 标签即结果：一次解析同时用于判断命中与构造条目，避免 entry_for 再算一遍。
-            let tags = extract_tags(&content);
+            let tags = extract_tags(content);
             if tags.iter().any(|value| value.eq_ignore_ascii_case(tag)) {
-                tag_hits.push(entry_with_tags(&path, &date, time, content, source, tags));
+                tag_hits.push(entry_for(&path, &date, entry, tags));
                 // 标签命中优先于字面量回退：凑够条数就可以直接返回。
                 // 纯 `#标签` 查询通常没有回退命中，不能等 text_hits 也满才退出。
                 if tag_hits.len() >= limit {
@@ -857,12 +875,12 @@ pub fn search_entries(dir: &Path, query: &str, limit: usize) -> std::io::Result<
                 let source_hit = source
                     .as_deref()
                     .is_some_and(|value| contains_fold(value, needle));
-                if contains_literal_tag(&content, needle)
+                if contains_literal_tag(content, needle)
                     || source_hit
                     || contains_fold(&date, needle)
-                    || contains_fold(&time, needle)
+                    || contains_fold(time, needle)
                 {
-                    text_hits.push(entry_with_tags(&path, &date, time, content, source, tags));
+                    text_hits.push(entry_for(&path, &date, entry, tags));
                 }
             }
         }
@@ -908,6 +926,18 @@ pub fn append_note(dir: &Path, date: &str, entry: &str) -> std::io::Result<PathB
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
+    if split_spans(entry).unclosed_fence {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "请先闭合正文中的代码块",
+        ));
+    }
+    if split_spans(&existing).unclosed_fence {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("请先闭合 {date}.md 末尾的代码块，再追加笔记"),
+        ));
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
 
     // 跟着原文件的行尾走：CRLF 文件追加后不能变成混合行尾。
@@ -921,6 +951,8 @@ pub fn append_note(dir: &Path, date: &str, entry: &str) -> std::io::Result<PathB
     };
     if existing.is_empty() {
         write!(file, "# {date}{eol}{eol}")?;
+    } else if !existing.ends_with('\n') {
+        write!(file, "{eol}{eol}")?;
     } else if !existing.ends_with(&format!("{eol}{eol}")) {
         write!(file, "{eol}")?;
     }
@@ -1231,30 +1263,111 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_identical_entries_are_not_rewritten() {
+        let text = "# 2026-10-21\n\n- 10:00 same\n\n- 10:00 same\n";
+        assert!(remove_entry(text, "2026-10-21", "10:00", "same", None).is_err());
+        assert!(replace_entry(text, "2026-10-21", "10:00", "same", None, "new").is_err());
+    }
+
+    #[test]
+    fn editing_a_note_cannot_swallow_the_following_entry() {
+        let text = "# 2026-10-21\n\n- 09:00 first\n\n- 10:00 second\n";
+        assert!(replace_entry(text, "2026-10-21", "09:00", "first", None, "```js\ncode").is_err());
+        let updated = replace_entry(
+            text,
+            "2026-10-21",
+            "09:00",
+            "first",
+            None,
+            "```js\ncode\n```",
+        )
+        .unwrap();
+        assert_eq!(parse_entries(&updated).len(), 2);
+    }
+
+    #[test]
+    fn source_disambiguates_edits_and_deletions() {
+        let text = "# 2026-10-21\n\n- 10:00 same\n  _来源：A_\n\n- 10:00 same\n  _来源：B_\n";
+        let after = remove_entry(text, "2026-10-21", "10:00", "same", Some("B")).unwrap();
+        assert_eq!(after, "# 2026-10-21\n\n- 10:00 same\n  _来源：A_\n");
+        assert!(remove_entry(text, "2026-10-21", "10:00", "same", None).is_err());
+        let edited =
+            replace_entry(text, "2026-10-21", "10:00", "same", Some("B"), "updated").unwrap();
+        assert_eq!(
+            edited,
+            text.replace("same\n  _来源：B_", "updated\n  _来源：B_")
+        );
+        assert!(replace_entry(&edited, "2026-10-21", "10:00", "same", Some("B"), "stale").is_err());
+    }
+
+    #[test]
+    fn append_after_markdown_without_final_newline_starts_a_new_block() {
+        let dir = std::env::temp_dir().join(format!("flashnote-append-eol-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("2026-10-21.md");
+        for eol in ["\n", "\r\n"] {
+            let original = format!("# 2026-10-21{eol}{eol}### 09:00{eol}markdown");
+            fs::write(&path, &original).unwrap();
+            append_note(&dir, "2026-10-21", "- 10:00 compact").unwrap();
+            let saved = fs::read_to_string(&path).unwrap();
+            assert_eq!(saved, format!("{original}{eol}{eol}- 10:00 compact{eol}"));
+            assert_eq!(parse_entries(&saved).len(), 2);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_rejects_open_fences_before_writing() {
+        let dir =
+            std::env::temp_dir().join(format!("flashnote-append-fence-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("2026-10-21.md");
+        let original = "# 2026-10-21\n\n- 09:00 first\n";
+        fs::write(&path, original).unwrap();
+        for entry in ["- 10:00 ```js\n  code", "### 10:00\n~~~~\n~~~"] {
+            assert!(append_note(&dir, "2026-10-21", entry).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let broken = "# 2026-10-21\n\n- 09:00 ```js\n  code";
+        fs::write(&path, broken).unwrap();
+        assert!(append_note(&dir, "2026-10-21", "- 10:00 second").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn removes_entry_and_keeps_others() {
         let text = "# 2026-10-21\n\n- 10:00 a\n\n- 11:00 b\n";
-        let updated = remove_entry(text, "2026-10-21", "10:00", "a").unwrap();
+        let updated = remove_entry(text, "2026-10-21", "10:00", "a", None).unwrap();
         assert_eq!(updated, "# 2026-10-21\n\n- 11:00 b\n");
     }
 
     #[test]
-    fn remove_returns_none_when_entry_missing() {
+    fn remove_returns_error_when_entry_missing() {
         let text = "# 2026-10-21\n\n- 10:00 a\n";
-        assert!(remove_entry(text, "2026-10-21", "10:00", "other").is_none());
-        assert!(remove_entry(text, "2026-10-21", "11:00", "a").is_none());
+        assert!(remove_entry(text, "2026-10-21", "10:00", "other", None).is_err());
+        assert!(remove_entry(text, "2026-10-21", "11:00", "a", None).is_err());
     }
 
     #[test]
     fn removes_last_entry_leaving_header() {
         let text = "# 2026-10-21\n\n- 10:00 a\n";
-        let updated = remove_entry(text, "2026-10-21", "10:00", "a").unwrap();
+        let updated = remove_entry(text, "2026-10-21", "10:00", "a", None).unwrap();
         assert_eq!(updated, "# 2026-10-21\n");
     }
 
     #[test]
     fn replaces_entry_content_in_place() {
         let text = "# 2026-10-21\n\n- 10:00 old\n  _来源：Chrome_\n\n- 11:00 b\n";
-        let updated = replace_entry(text, "2026-10-21", "10:00", "old", "new line").unwrap();
+        let updated = replace_entry(
+            text,
+            "2026-10-21",
+            "10:00",
+            "old",
+            Some("Chrome"),
+            "new line",
+        )
+        .unwrap();
         assert_eq!(
             updated,
             "# 2026-10-21\n\n- 10:00 new line\n  _来源：Chrome_\n\n- 11:00 b\n"
@@ -1264,7 +1377,15 @@ mod tests {
     #[test]
     fn replace_keeps_markdown_format() {
         let text = "# 2026-10-21\n\n### 10:00\n## 标题\n\n<!-- 来源：VS Code -->\n";
-        let updated = replace_entry(text, "2026-10-21", "10:00", "## 标题", "## 新标题").unwrap();
+        let updated = replace_entry(
+            text,
+            "2026-10-21",
+            "10:00",
+            "## 标题",
+            Some("VS Code"),
+            "## 新标题",
+        )
+        .unwrap();
         assert_eq!(
             updated,
             "# 2026-10-21\n\n### 10:00\n## 新标题\n\n<!-- 来源：VS Code -->\n"
@@ -1305,6 +1426,21 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].content, "记录一下闪记的用法");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_entries_are_shared_until_their_file_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("flashnote-shared-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("2026-10-21.md");
+        fs::write(&path, "- 10:00 original\n").unwrap();
+        let cached = entries_of(&path).unwrap();
+        assert!(Arc::ptr_eq(&cached, &entries_of(&path).unwrap()));
+        append_note(&dir, "2026-10-21", "- 11:00 next").unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(entries_of(&path).unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
