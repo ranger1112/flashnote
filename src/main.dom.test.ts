@@ -1570,6 +1570,25 @@ describe("云同步", () => {
     expect(node<HTMLElement>("#toast-message").textContent).toContain("请先点「保存」");
   });
 
+  it("立即同步会比较 GitHub 地址内的有效分支，分支区分大小写", async () => {
+    await boot({
+      get_settings: () => ({
+        ...baseSettings,
+        sync: { ...baseSettings.sync, kind: "github", enabled: true, url: "https://github.com/alice/notes/tree/main" },
+      }),
+    });
+    await openSettings();
+    const url = node<HTMLInputElement>("#sync-url");
+    url.value = "https://github.com/alice/notes/tree/Main";
+    node<HTMLButtonElement>("#sync-now").click();
+    await flush();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("sync_now");
+    url.value = "https://github.com/Alice/notes.git/tree/main/src?tab=test";
+    node<HTMLButtonElement>("#sync-now").click();
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("sync_now");
+  });
+
   it("保存失败时保留输入并显示后端错误", async () => {
     await boot({
       update_sync_config: () => Promise.reject("地址格式不正确"),
@@ -1727,6 +1746,20 @@ describe("云同步", () => {
 
     handler({
       payload: syncStatus({
+        configured: true, enabled: true, lastSyncAt: new Date().toISOString(),
+        summary: {
+          startedAt: new Date(Date.now() + 500).toISOString(),
+          uploaded: 0, downloaded: 0, merged: 0, deleted: 0, incomplete: true,
+          warnings: ["本轮请求数已达上限，剩余文件留待下一轮"],
+        },
+      }),
+    });
+    await flush();
+    expect(node<HTMLElement>("#sync-indicator").textContent).toBe("部分同步");
+    expect(node<HTMLElement>("#sync-indicator").title).toContain("请求数");
+
+    handler({
+      payload: syncStatus({
         configured: true,
         enabled: true,
         lastSyncAt: "2026-10-25T10:00:00Z",
@@ -1748,6 +1781,61 @@ describe("云同步", () => {
     await flush();
 
     expect(node<HTMLElement>("#sync-indicator").textContent).toBe("已同步");
+  });
+
+  it("同步下载后刷新历史正文，行内编辑期间推迟刷新", async () => {
+    await boot({ get_sync_file_states: () => [{ date: "2026-10-21", state: "synced" }] });
+    await openHistory();
+    const downloaded = () => statusHandler()({
+      payload: syncStatus({
+        configured: true, enabled: true, lastSyncAt: new Date().toISOString(),
+        summary: { uploaded: 0, downloaded: 1, merged: 0, deleted: 0, warnings: [] },
+      }),
+    });
+    notes = [entry("09:00", "设备 B 更新")];
+    downloaded();
+    await flush();
+    expect(node<HTMLElement>(".date-sync").textContent).toBe("已同步");
+    expect(entries()[0].textContent).toContain("设备 B 更新");
+    editButton().click();
+    node<HTMLTextAreaElement>(".entry-edit").value = "正在编辑";
+    notes = [entry("09:00", "设备 C 更新")];
+    downloaded();
+    await flush();
+    expect(node<HTMLTextAreaElement>(".entry-edit").value).toBe("正在编辑");
+    node<HTMLButtonElement>(".entry-edit-actions .btn:not(.primary)").click();
+    await flush();
+    expect(entries()[0].textContent).toContain("设备 C 更新");
+  });
+
+  it("同步重读已展开的分页，并保留五秒撤销窗口", async () => {
+    notes = Array.from({ length: 125 }, (_, index) => entry("09:00", `第 ${index} 条`));
+    await boot({
+      list_notes: (args) => {
+        const offset = Number(args?.offset);
+        return notes.slice(offset, offset + Number(args?.limit));
+      },
+    });
+    await openHistory();
+    node<HTMLButtonElement>(".load-more").click();
+    await flush();
+    expect(entries()).toHaveLength(125);
+    vi.useFakeTimers();
+    deleteButton().click();
+    notes[1] = entry("09:00", "跨设备编辑");
+    statusHandler()({
+      payload: syncStatus({
+        configured: true, enabled: true, lastSyncAt: new Date().toISOString(),
+        summary: { uploaded: 0, downloaded: 0, merged: 1, deleted: 0, warnings: [] },
+      }),
+    });
+    await flush();
+    expect(entries()).toHaveLength(124);
+    node<HTMLButtonElement>("#undo-action").click();
+    await flush();
+    expect(entries()).toHaveLength(125);
+    expect(entries()[1].textContent).toContain("跨设备编辑");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("delete_note_entry", expect.anything());
   });
 });
 

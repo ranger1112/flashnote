@@ -3,7 +3,7 @@
 //! 状态目录按笔记目录的哈希隔离：换目录等于换一份状态，不会把旧记录的删除
 //! 传播到新目录。写入一律「临时文件 + rename」，与应用设置的落盘方式一致。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,9 @@ pub(crate) struct FileRecord {
 pub(crate) struct SyncState {
     pub version: u32,
     pub files: BTreeMap<String, FileRecord>,
+    /// 保护按文件持续到两侧都恢复，不能被后续轮次的新增文件稀释。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub protected_deletions: BTreeSet<String>,
     pub last_sync_at: Option<String>,
 }
 
@@ -42,6 +45,7 @@ impl Default for SyncState {
         Self {
             version: STATE_VERSION,
             files: BTreeMap::new(),
+            protected_deletions: BTreeSet::new(),
             last_sync_at: None,
         }
     }
@@ -223,7 +227,7 @@ pub(crate) fn sha256_base64(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub(crate) fn mtime_ns(modified: SystemTime) -> u64 {

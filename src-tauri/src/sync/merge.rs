@@ -25,6 +25,11 @@ pub(crate) fn merge(base: &str, local: &str, remote: &str) -> Option<MergeResult
     let base = Parsed::new(base)?;
     let local = Parsed::new(local)?;
     let remote = Parsed::new(remote)?;
+    // 自由格式的 Markdown 也可能全部位于 header。双改时交给冲突副本保留原文。
+    if local.header != remote.header && local.header != base.header && remote.header != base.header
+    {
+        return None;
+    }
     Some(merge_parsed(&base, &local, &remote))
 }
 
@@ -40,6 +45,9 @@ struct Parsed<'a> {
 impl<'a> Parsed<'a> {
     fn new(text: &'a str) -> Option<Self> {
         let layout = split_spans(text);
+        if layout.unclosed_fence {
+            return None;
+        }
         let mut entries = Vec::with_capacity(layout.spans.len());
         for span in &layout.spans {
             entries.push(parse_block(&span.entry)?);
@@ -253,7 +261,7 @@ fn render(
     let mut last_blank = true;
 
     // 头部：本地改过就用本地，否则沿用远端原文。
-    if local.header != base.header {
+    if local.header != base.header && local.header != remote.header {
         for line in &local.header {
             out.push_str(line);
             out.push_str(remote.eol);
@@ -519,6 +527,16 @@ mod tests {
             result.text,
             "# 2026-10-23\n\n### 10:00\n正文\n\n- 11:00 新增\n\n### 12:00\n远端\n"
         );
+    }
+
+    #[test]
+    fn conflicting_header_edits_require_a_copy() {
+        let base = "# date\n\n- 10:00 a\n";
+        let local = "# date\nlocal intro\n\n- 10:00 a\n";
+        let remote = "# date\nremote intro\n\n- 10:00 a\n";
+        assert!(merge(base, local, remote).is_none());
+        assert_eq!(merged(base, local, local).text, local);
+        assert!(merge("", local, "# date\n\n### 09:00\n```js\ncode").is_none());
     }
 
     #[test]

@@ -30,6 +30,8 @@ let noteOffset = 0;
 let hasMoreNotes = false;
 let serverFiltered = false;
 let searchSeq = 0;
+let syncRefreshPending = false;
+let deletesInFlight = 0;
 /** 历史面板最近一次读取失败的提示；为空表示没有错误。 */
 let historyError: string | null = null;
 /** 日期 → 文件级同步状态（`synced` / `pending` / `conflict`）。 */
@@ -133,7 +135,8 @@ export function suspendHistoryForLock(): void {
   }
 }
 
-export function closeHistory(animate = true, force = false): void {  if (ui.historyPanel.classList.contains("hidden")) return;
+export function closeHistory(animate = true, force = false): void {
+  if (ui.historyPanel.classList.contains("hidden")) return;
   // 编辑框里有未保存的改动：直接关闭会静默丢掉，必须先保存或取消。
   // 收起窗口（force）例外，否则用户没法用快捷键收起小窗。
   if (!force && hasOpenEditor()) {
@@ -202,6 +205,7 @@ async function commitPendingDelete(): Promise<void> {
   pendingDelete = null;
   window.clearTimeout(pending.timer);
   hideUndoBar();
+  deletesInFlight += 1;
 
   try {
     await invoke("delete_note_entry", entryTarget(pending.note));
@@ -219,6 +223,9 @@ async function commitPendingDelete(): Promise<void> {
     notes.splice(Math.min(pending.index, notes.length), 0, pending.note);
     renderNotes();
     toast(String(error), true);
+  } finally {
+    deletesInFlight -= 1;
+    refreshAfterSync();
   }
 }
 
@@ -231,6 +238,7 @@ function undoDelete(): void {
   notes.splice(Math.min(pending.index, notes.length), 0, pending.note);
   renderNotes();
   toast("已恢复", false, 1200);
+  refreshAfterSync();
 }
 
 function startEdit(note: NoteEntry, contentEl: HTMLElement, editButton: HTMLButtonElement): void {
@@ -263,6 +271,7 @@ function startEdit(note: NoteEntry, contentEl: HTMLElement, editButton: HTMLButt
   const close = (): void => {
     wrap.replaceWith(contentEl);
     contentEl.dataset.editing = "";
+    refreshAfterSync();
     if (savedWhileEditing) {
       // 保存成功但编辑器里还有新输入，用户最终选择取消：按已保存的内容
       // 重渲列表，否则会一直显示保存前的旧文本。
@@ -544,36 +553,46 @@ function filterByTag(tag: string): void {
   void runSearch();
 }
 
-async function loadNotes(reset = true): Promise<void> {
+async function loadNotes(reset = true, preserveView = false): Promise<void> {
   if (hasOpenEditor()) return;
   const seq = ++searchSeq;
-  if (reset) noteOffset = 0;
+  const offset = reset ? 0 : noteOffset;
+  const limit = preserveView ? Math.max(PAGE_SIZE, noteOffset) : PAGE_SIZE;
+  const scrollTop = ui.entryList.scrollTop;
 
   try {
-    const batch = await invoke<NoteEntry[]>("list_notes", {
-      limit: PAGE_SIZE,
-      offset: noteOffset,
-    });
-    if (seq !== searchSeq) return;
+    // 单次 IPC 上限 1000，按页补齐已展开的历史。
+    const batch: NoteEntry[] = [];
+    while (batch.length < limit) {
+      const size = Math.min(limit - batch.length, 1000);
+      const page = await invoke<NoteEntry[]>("list_notes", { limit: size, offset: offset + batch.length });
+      if (seq !== searchSeq) return;
+      batch.push(...page);
+      if (page.length < size) break;
+    }
+    if (deferRefreshWhileEditing()) return;
     historyError = null;
     // 待删除的条目还没写盘，服务端仍会返回它；只过滤渲染，不影响偏移推进
     const visible = dropPendingDelete(batch);
     notes = reset ? visible : [...notes, ...visible];
     noteOffset = nextOffset(noteOffset, batch.length, reset);
-    hasMoreNotes = batch.length === PAGE_SIZE;
+    hasMoreNotes = batch.length === limit;
     serverFiltered = false;
   } catch (error) {
     if (seq !== searchSeq) return;
-    if (reset) notes = [];
+    if (reset) {
+      notes = [];
+      noteOffset = 0;
+    }
     hasMoreNotes = false;
     historyError = String(error);
     toast(String(error), true);
   }
   renderNotes();
-  if (reset) ui.entryList.scrollTop = 0;
+  if (reset) ui.entryList.scrollTop = preserveView ? scrollTop : 0;
 }
 
-async function runSearch(): Promise<void> {
+async function runSearch(preserveView = false): Promise<void> {
   if (hasOpenEditor()) {
     toast("请先保存或取消正在编辑的笔记", true);
     return;
@@ -581,9 +600,10 @@ async function runSearch(): Promise<void> {
   // 待删除项不提前落盘（会缩短撤销窗口），改为在结果里过滤掉
   const seq = ++searchSeq;
   const term = ui.historySearch.value.trim();
+  const scrollTop = ui.entryList.scrollTop;
   if (!term) {
     serverFiltered = false;
-    await loadNotes(true);
+    await loadNotes(true, preserveView);
     return;
   }
 
@@ -592,7 +612,7 @@ async function runSearch(): Promise<void> {
       query: term,
       limit: SEARCH_LIMIT,
     });
-    if (seq !== searchSeq) return;
+    if (seq !== searchSeq || deferRefreshWhileEditing()) return;
     historyError = null;
     notes = dropPendingDelete(results);
     noteOffset = 0;
@@ -606,7 +626,21 @@ async function runSearch(): Promise<void> {
     toast(String(error), true);
   }
   renderNotes();
-  ui.entryList.scrollTop = 0;
+  ui.entryList.scrollTop = preserveView ? scrollTop : 0;
+}
+
+// 读取期间用户也可能刚打开编辑器，推迟整个列表替换，保留编辑器绑定的记录。
+function deferRefreshWhileEditing(): boolean {
+  if (!hasOpenEditor()) return false;
+  syncRefreshPending = true;
+  return true;
+}
+
+function refreshAfterSync(): void {
+  if (!syncRefreshPending || ui.historyPanel.classList.contains("hidden")) return;
+  if (hasOpenEditor() || pendingDelete || deletesInFlight) return;
+  syncRefreshPending = false;
+  void runSearch(true);
 }
 
 export function refreshNotes(): void {
@@ -652,6 +686,7 @@ export function showHistoryPanel(): void {
   noteOffset = 0;
   hasMoreNotes = false;
   historyError = null;
+  syncRefreshPending = false;
   invalidateFileStates();
   paintPreviewButton();
   ui.entryList.replaceChildren();
@@ -676,10 +711,15 @@ export function initHistory(hooks: HistoryHooks): void {
     void invoke("open_notes_dir").catch((error) => toast(String(error), true));
   });
   ui.undoAction.addEventListener("click", () => undoDelete());
-  // 一轮同步结束后，日期行的状态要跟着变（待同步 → 已同步）
-  subscribeSyncStatus(() => {
-    if (ui.historyPanel.classList.contains("hidden")) return;
+  subscribeSyncStatus(({ running, summary }) => {
+    if (running || ui.historyPanel.classList.contains("hidden")) return;
     invalidateFileStates();
-    void refreshFileStates();
+    if (summary && (summary.downloaded || summary.merged || summary.deleted)) {
+      syncRefreshPending = true;
+      paintFileStates();
+      refreshAfterSync();
+    } else if (!syncRefreshPending) {
+      void refreshFileStates();
+    }
   });
 }

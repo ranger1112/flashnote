@@ -19,6 +19,7 @@ export interface SyncSummary {
   skipped: number;
   conflicts: number;
   aborted: boolean;
+  incomplete: boolean;
   errors: string[];
   warnings: string[];
   startedAt: string;
@@ -104,6 +105,12 @@ function paintSyncIndicator(status: SyncStatus): void {
     el.title = status.lastError;
     return;
   }
+  if (status.summary?.incomplete) {
+    el.textContent = "部分同步";
+    el.classList.add("pending");
+    el.title = status.summary.warnings.join("；");
+    return;
+  }
   if (pendingSince !== null) {
     const started = status.summary?.startedAt ? Date.parse(status.summary.startedAt) : NaN;
     if (!Number.isNaN(started) && started >= pendingSince) {
@@ -146,6 +153,8 @@ export function describeStatus(status: SyncStatus): string[] {
     parts.push("正在同步…");
   } else if (status.lastError) {
     parts.push(`同步失败：${status.lastError}`);
+  } else if (status.summary?.incomplete) {
+    parts.push("部分同步");
   } else if (status.lastSyncAt) {
     parts.push(`上次同步 ${formatTime(status.lastSyncAt)}`);
   } else {
@@ -265,6 +274,12 @@ function normalizeRepoUrl(value: string): string {
   const match = /github\.com[/:]+([^/\s]+)\/([^/\s#?]+)/i.exec(value.trim());
   if (!match) return value.trim();
   return `${match[1].toLowerCase()}/${match[2].replace(/\.git$/i, "").toLowerCase()}`;
+}
+
+/** 与后端 parse_repo 一致，目录页仅取 tree 后第一段，分支名区分大小写。 */
+function githubBranch({ url, username }: SyncFormDraft): string {
+  const parts = url.trim().split(/[?#]/, 1)[0].replace(/^https?:\/\//, "").split("/").filter(Boolean);
+  return parts[3] === "tree" && parts[4] ? parts[4] : username.trim();
 }
 
 /** 公网明文 http 需要用户再确认一次；本机与私网地址不打扰。 */
@@ -392,14 +407,13 @@ function formDiffersFromSaved(): boolean {
   const form = readSyncForm();
   const saved = settings.sync;
   if (form.kind !== saved.kind) return true;
-  const sameUrl =
+  const sameTarget =
     form.kind === "github"
-      ? normalizeRepoUrl(form.url) === normalizeRepoUrl(saved.url)
-      : normalizeSyncUrl(form.url) === normalizeSyncUrl(saved.url);
+      ? normalizeRepoUrl(form.url) === normalizeRepoUrl(saved.url) && githubBranch(form) === githubBranch(saved)
+      : normalizeSyncUrl(form.url) === normalizeSyncUrl(saved.url) && form.username === saved.username.trim();
   return (
-    !sameUrl ||
+    !sameTarget ||
     form.enabled !== saved.enabled ||
-    form.username !== saved.username ||
     form.intervalMinutes !== saved.intervalMinutes ||
     form.allowInsecureHttp !== saved.allowInsecureHttp ||
     form.deviceName !== saved.deviceName
