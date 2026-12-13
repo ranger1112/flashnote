@@ -237,6 +237,7 @@ Nextcloud、NAS 自带 WebDAV、[dufs](https://github.com/sigoden/dufs)、`rclon
 要点：
 
 - 只提交 `*.md`；`.bak-*`、`.tmp-*` 这类备份和临时文件不进历史。
+- 已暂存的其他类型文件会保留在暂存区。如果手动暂存了 Markdown，闪记会暂停本次自动提交，可在设置中查看原因。处理完手动暂存后，下次保存会再次尝试备份。
 - 没有改动时不产生空提交；提交信息形如 `笔记 2026-10-31 15:20（1 个文件）`。
 - 没配过 `user.name` / `user.email` 的机器会用一次性身份 `FlashNote <flashnote@localhost>` 提交，不改你的全局 Git 配置。
 - 闪记不 clone、不 push、不接触任何远端凭据；推送策略完全由你决定。

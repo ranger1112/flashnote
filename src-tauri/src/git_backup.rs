@@ -135,54 +135,39 @@ pub(crate) fn commit(dir: &Path) -> Result<bool, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // 仓库正处于合并冲突时不能提交：`git add` 会把带冲突标记的文件标成已解决，
-    // 一次保存就等于替用户「解决」了冲突并把标记写进历史。
-    let unmerged = run(Some(dir), &["ls-files", "-u"])?;
-    if unmerged.status.success() && !unmerged.stdout.is_empty() {
-        return Err("笔记仓库有未解决的合并冲突，已跳过自动提交".to_string());
-    }
-
-    // 用户索引干净时，提交后把私有索引同步回去，避免 `git status` 显示一批
-    // 「已暂存的删除」；用户有暂存内容时绝不碰真实索引。
-    let index_clean = run(Some(dir), &["diff", "--no-ext-diff", "--cached", "--quiet"])
-        .map(|out| out.status.code() == Some(0))
-        .unwrap_or(false);
-
-    let head = match run(Some(dir), &["rev-parse", "--verify", "HEAD"]) {
-        Ok(out) if out.status.success() => {
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        }
-        _ => None,
-    };
-
-    let index = new_private_index();
-    let result = commit_with_index(dir, head.as_deref(), &index, index_clean);
+    // 使用 Git 约定的锁，复制索引到发布新索引之间，其他 git add 不会被覆盖。
+    let git = dir.join(".git");
+    let lock = git.join("index.lock");
+    fs::File::create_new(&lock)
+        .map_err(|error| format!("无法锁定 Git 暂存区，已跳过自动提交：{error}"))?;
+    let index = new_private_index(&git);
+    let result = commit_with_index(dir, &git.join("index"), &index);
     let _ = fs::remove_file(&index);
-    let _ = fs::remove_file(format!("{}.lock", index.display()));
+    let _ = fs::remove_file(&lock);
     result
 }
 
-/// 用私有索引提交，真实索引保持原样；这样用户在笔记仓库里的 `git add -p`
-/// 不会被一次保存覆盖。hooks 与外部 filter 的风险也在这里一并处理。
-fn commit_with_index(
-    dir: &Path,
-    head: Option<&str>,
-    index: &Path,
-    index_clean: bool,
-) -> Result<bool, String> {
+fn commit_with_index(dir: &Path, real: &Path, index: &Path) -> Result<bool, String> {
     let mut envs: Vec<(&str, String)> = vec![
         ("GIT_INDEX_FILE", index.to_string_lossy().into_owned()),
         // 仓库配置里的 core.worktree 可以把操作引到别的目录；强制用笔记目录。
         ("GIT_WORK_TREE", dir.to_string_lossy().into_owned()),
     ];
 
-    let read = if head.is_some() {
-        run_with_env(Some(dir), &["read-tree", "HEAD"], &envs)?
-    } else {
-        run_with_env(Some(dir), &["read-tree", "--empty"], &envs)?
-    };
-    if !read.status.success() {
-        return Err(format!("git read-tree 失败：{}", stderr(&read)));
+    // 从真实索引开始，git commit --only 只提交 Markdown，保留其它暂存内容。
+    match fs::copy(real, index) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("复制 Git 暂存区失败：{error}")),
+    }
+    let unmerged = run_with_env(Some(dir), &["ls-files", "-u"], &envs)?;
+    if !unmerged.status.success() || !unmerged.stdout.is_empty() {
+        return Err("笔记仓库有未解决的合并冲突或索引不可读，已跳过自动提交".to_string());
+    }
+    let diff = ["diff", "--no-ext-diff", "--cached", "--quiet", "--", "*.md"];
+    let user_staged = run_with_env(Some(dir), &diff, &envs)?;
+    if !user_staged.status.success() {
+        return Err("Markdown 文件已手动暂存或索引不可读，已暂停自动提交".to_string());
     }
 
     // 仓库里的 .gitattributes / 配置可以给 Markdown 指定外部 clean filter，
@@ -203,13 +188,11 @@ fn commit_with_index(
     }
 
     // 暂存区与 HEAD 一致：这次保存没有产生新内容（例如重复确认了同一条删除）
-    let staged = run_with_env(
-        Some(dir),
-        &["diff", "--no-ext-diff", "--cached", "--quiet", "--", "*.md"],
-        &envs,
-    )?;
-    if staged.status.success() {
-        return Ok(false);
+    let staged = run_with_env(Some(dir), &diff, &envs)?;
+    match staged.status.code() {
+        Some(0) => return Ok(false),
+        Some(1) => {}
+        _ => return Err(format!("检查 Git 暂存区失败：{}", stderr(&staged))),
     }
 
     let changed = run_with_env(
@@ -249,6 +232,7 @@ fn commit_with_index(
         &[
             "commit",
             "-q",
+            "--only",
             "--no-verify",
             "-m",
             message.as_str(),
@@ -261,51 +245,17 @@ fn commit_with_index(
         return Err(format!("git commit 失败：{}", stderr(&out)));
     }
 
-    if index_clean {
-        sync_private_index(dir, index);
-    }
+    fs::rename(index, real).map_err(|error| format!("Git 已提交，更新暂存区失败：{error}"))?;
     Ok(true)
 }
 
-/// 把提交后的私有索引写回真实索引。只在用户索引原本干净时调用，
-/// 失败只影响 `git status` 的显示，不影响已经产生的提交。
-fn sync_private_index(dir: &Path, private: &Path) {
-    let Ok(out) = run(Some(dir), &["rev-parse", "--git-path", "index"]) else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return;
-    }
-    let real = {
-        let path = PathBuf::from(&raw);
-        if path.is_absolute() {
-            path
-        } else {
-            dir.join(path)
-        }
-    };
-    let tmp = real.with_file_name(format!(".flashnote-index-{}", std::process::id()));
-    if fs::copy(private, &tmp).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return;
-    }
-    if fs::rename(&tmp, &real).is_err() {
-        let _ = fs::remove_file(&tmp);
-        log::warn!("同步自动提交后的索引失败，git status 可能仍显示旧状态");
-    }
-}
-
-fn new_private_index() -> PathBuf {
+fn new_private_index(git: &Path) -> PathBuf {
     let seq = INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!(
+    git.join(format!(
         "flashnote-git-index-{}-{nanos}-{seq}",
         std::process::id()
     ))
@@ -604,6 +554,47 @@ mod tests {
     }
 
     #[test]
+    fn auto_commit_handles_deleting_the_last_markdown_file() {
+        if !available() {
+            return;
+        }
+        let dir = temp_dir("last-delete");
+        init(&dir).unwrap();
+        let note = dir.join("2026-10-01.md");
+        fs::write(&note, "v1\n").unwrap();
+        assert!(commit(&dir).unwrap());
+        fs::remove_file(&note).unwrap();
+        assert!(commit(&dir).unwrap());
+        let status = run(Some(&dir), &["status", "--porcelain"]).unwrap();
+        assert!(status.stdout.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn automatic_commit_does_not_stage_a_revert_of_the_note() {
+        if !available() {
+            return;
+        }
+        let dir = temp_dir("staged-other");
+        init(&dir).unwrap();
+        let note = dir.join("2026-10-01.md");
+        fs::write(&note, "v1\n").unwrap();
+        assert!(commit(&dir).unwrap());
+        fs::write(dir.join("todo.txt"), "manual\n").unwrap();
+        assert!(run(Some(&dir), &["add", "--", "todo.txt"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(&note, "v2\n").unwrap();
+        assert!(commit(&dir).unwrap());
+        let staged = run(Some(&dir), &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "todo.txt");
+        let version = run(Some(&dir), &["show", "HEAD:2026-10-01.md"]).unwrap();
+        assert_eq!(version.stdout, b"v2\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn commit_does_not_sweep_user_staged_files() {
         if !available() {
             return;
@@ -640,7 +631,13 @@ mod tests {
         run(Some(&dir), &["add", "--", "2026-11-01.md"]).unwrap();
         let before = run(Some(&dir), &["ls-files", "-s"]).unwrap().stdout;
 
-        assert!(commit(&dir).unwrap());
+        fs::write(dir.join("2026-11-01.md"), "new working copy\n").unwrap();
+        assert!(commit(&dir).unwrap_err().contains("手动暂存"));
+        assert!(!dir.join(".git/index.lock").exists());
+        assert!(!run(Some(&dir), &["rev-parse", "--verify", "HEAD"])
+            .unwrap()
+            .status
+            .success());
 
         let after = run(Some(&dir), &["ls-files", "-s"]).unwrap().stdout;
         assert_eq!(before, after, "自动提交不应改写用户索引");
