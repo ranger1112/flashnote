@@ -315,6 +315,18 @@ describe("编辑保护", () => {
 });
 
 describe("删除与撤销", () => {
+  it("删除同分钟同正文的条目时保留另一来源，提交包含选中来源", async () => {
+    notes = ["B", "A"].map((source) => ({ ...entry("09:00", "相同"), source }));
+    await boot({ list_notes: () => notes.slice() });
+    await openHistory();
+    vi.useFakeTimers();
+    deleteButton().click();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(mocks.invoke).toHaveBeenCalledWith("delete_note_entry", expect.objectContaining({ source: "B" }));
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0].textContent).toContain("来源：A");
+  });
+
   it("删除后 5 秒内撤销会恢复条目，且不会写盘", async () => {
     await boot();
     await openHistory();
@@ -411,6 +423,7 @@ describe("续写", () => {
       path: "D:\\Notes\\2026-10-21.md",
       date: "2026-10-21",
       time: "09:00",
+      source: null,
       content: "第一条",
       newContent: "第一条续写",
     });
@@ -617,6 +630,7 @@ describe("续写", () => {
   });
 
   it("续写状态随草稿跨重启恢复，保存仍更新原记录", async () => {
+    notes[0].source = "VS Code";
     await boot();
     await openHistory();
     continueButton().click();
@@ -647,6 +661,7 @@ describe("续写", () => {
       path: "D:\\Notes\\2026-10-21.md",
       date: "2026-10-21",
       time: "09:00",
+      source: "VS Code",
       content: "第一条",
       newContent: "续写草稿",
     });
@@ -672,16 +687,11 @@ describe("续写", () => {
     expect(node<HTMLElement>("#continuation-bar").hidden).toBe(true);
   });
 
-  it("原记录被外部改写后续写保存会刷新定位并重试", async () => {
-    let attempts = 0;
+  it("原记录已被移除时保留草稿，拒绝覆盖同分钟的另一条记录", async () => {
+    notes = [entry("09:00", "A"), entry("09:00", "B")];
     await boot({
-      update_note_entry: () => {
-        attempts += 1;
-        return attempts === 1
-          ? Promise.reject("没有找到这条笔记，可能已被其他程序修改")
-          : Promise.resolve([]);
-      },
-      get_note_entries: () => [entry("09:00", "外部修改后的正文")],
+      update_note_entry: (args) => args?.content === "A" ? Promise.reject("原记录已变化") : [],
+      get_note_entries: () => [entry("09:00", "B")],
     });
     await openHistory();
     continueButton().click();
@@ -696,12 +706,10 @@ describe("续写", () => {
     await flush();
 
     const updates = mocks.invoke.mock.calls.filter(([cmd]) => cmd === "update_note_entry");
-    expect(updates).toHaveLength(2);
-    expect(updates[1][1]).toMatchObject({
-      content: "外部修改后的正文",
-      newContent: "续写内容",
-    });
-    expect(node<HTMLElement>("#toast-message").textContent).toContain("已更新");
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toMatchObject({ content: "A", newContent: "续写内容" });
+    expect(note.value).toBe("续写内容");
+    expect(node<HTMLElement>("#toast-message").textContent).toContain("退出续写");
   });
 
   it("退出续写后再次续写同一条不会追加重复记录", async () => {

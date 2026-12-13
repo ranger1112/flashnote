@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
+  entryTarget,
   exactTagTerm,
   matchesLiteralTag,
   matchesTerm,
@@ -203,12 +204,7 @@ async function commitPendingDelete(): Promise<void> {
   hideUndoBar();
 
   try {
-    await invoke("delete_note_entry", {
-      path: pending.note.path,
-      date: pending.note.date,
-      time: pending.note.time,
-      content: pending.note.content,
-    });
+    await invoke("delete_note_entry", entryTarget(pending.note));
     markSyncPending();
     // 删除完成前发出的列表请求，返回结果里还带着这条笔记，直接作废
     searchSeq += 1;
@@ -299,10 +295,7 @@ function startEdit(note: NoteEntry, contentEl: HTMLElement, editButton: HTMLButt
     save.disabled = true;
     try {
       const tags = await invoke<string[]>("update_note_entry", {
-        path: note.path,
-        date: note.date,
-        time: note.time,
-        content: note.content,
+        ...entryTarget(note),
         newContent: value,
       });
       markSyncPending();

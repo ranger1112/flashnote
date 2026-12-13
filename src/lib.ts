@@ -12,6 +12,13 @@ export interface NoteEntry {
   path: string;
 }
 
+export type EntryTarget = Pick<NoteEntry, "path" | "date" | "time" | "content" | "source">;
+
+/** 编辑、续写和删除都提交读取时的原始记录，供后端在写入锁内复核。 */
+export function entryTarget({ path, date, time, content, source }: NoteEntry): EntryTarget {
+  return { path, date, time, content, source };
+}
+
 /** KeyboardEvent 里跟快捷键录制有关的字段，测试时可以直接构造。 */
 export type AccelEvent = Pick<
   KeyboardEvent,
@@ -148,13 +155,15 @@ export function sameEntry(left: NoteEntry, right: NoteEntry): boolean {
     left.path === right.path &&
     left.date === right.date &&
     left.time === right.time &&
-    left.content === right.content
+    left.content === right.content &&
+    left.source === right.source
   );
 }
 
 /** 从列表里剔掉指定条目，用于过滤服务端返回的、尚未落盘的待删除项。 */
 export function withoutEntry<T extends NoteEntry>(list: T[], target: NoteEntry): T[] {
-  return list.filter((note) => !sameEntry(note, target));
+  const index = list.findIndex((note) => sameEntry(note, target));
+  return index < 0 ? list : [...list.slice(0, index), ...list.slice(index + 1)];
 }
 
 /**

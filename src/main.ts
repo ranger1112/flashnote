@@ -17,7 +17,6 @@ import {
   activeContinuation,
   endContinuation,
   initContinuation,
-  refreshContinuationContent,
   startContinuation,
   updateContinuationContent,
 } from "./continuation";
@@ -185,21 +184,7 @@ async function saveNote(options: SaveOptions = {}): Promise<SaveResult> {
         return settleSave(raw, `未修改 · ${target.time}`, options);
       }
 
-      const update = () =>
-        invoke<string[]>("update_note_entry", {
-          path: target.path,
-          date: target.date,
-          time: target.time,
-          content: target.content,
-          newContent: content,
-        });
-      try {
-        await update();
-      } catch (error) {
-        // 原记录可能已被历史面板、外部编辑器或同步改写：刷新定位依据后重试一次
-        if (!(await refreshContinuationContent(target))) throw error;
-        await update();
-      }
+      await invoke<string[]>("update_note_entry", { ...target, newContent: content });
       // 已经在磁盘上产生变更，先标记待同步；真正的同步结果由 sync-status 广播回来。
       markSyncPending();
       // 下一次保存必须用新正文定位原记录
@@ -214,7 +199,7 @@ async function saveNote(options: SaveOptions = {}): Promise<SaveResult> {
     endContinuation();
     return settleSave(raw, `已保存 · ${saved.time}`, options);
   } catch (error) {
-    toast(String(error), true);
+    toast(target ? `${String(error)}。可退出续写并另存为新记录` : String(error), true);
     return { ok: false, editorChanged: false };
   } finally {
     saving = false;

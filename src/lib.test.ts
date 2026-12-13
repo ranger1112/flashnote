@@ -180,12 +180,17 @@ describe("sameEntry", () => {
     expect(sameEntry(note(), note({ content: "另一条" }))).toBe(false);
   });
 
-  it("来源不影响身份判断（后端删除时也不看来源）", () => {
-    expect(sameEntry(note(), note({ source: "https://example.com" }))).toBe(true);
+  it("来源不同的同分钟同正文记录是不同条目", () => {
+    expect(sameEntry(note(), note({ source: "https://example.com" }))).toBe(false);
   });
 });
 
 describe("withoutEntry", () => {
+  it("只排除一条匹配记录，保留重复项与其他来源", () => {
+    const other = note({ source: "B" });
+    expect(withoutEntry([note(), note(), other], note())).toEqual([note(), other]);
+  });
+
   it("剔除匹配的条目并保留其余顺序", () => {
     const list = [note({ time: "09:00" }), note({ time: "10:00" }), note({ time: "11:00" })];
     expect(withoutEntry(list, note({ time: "10:00" })).map((item) => item.time)).toEqual([
